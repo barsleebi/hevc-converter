@@ -1,0 +1,159 @@
+# =============================================================
+# HEVC Conversion Service — Docker Compose
+# =============================================================
+# Adjust volume paths and environment variables for your setup.
+# Copy this file and rename to docker-compose.override.yml or
+# use an .env file for site-specific values.
+#
+# Quick start:
+#   docker compose up -d
+#   docker compose logs -f
+# =============================================================
+
+version: "3.8"
+
+services:
+  hevc-converter:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hevc-converter:latest
+    container_name: hevc-converter
+    restart: unless-stopped
+
+    # ── Intel GPU device passthrough ───────────────────────────
+    # renderD128 is the Intel Arc GPU render node.
+    # Adjust if your system uses a different render node.
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+
+    # Needed so the container process can access the render device
+    # without running as root. GID 105 is the typical 'render' group;
+    # check with: getent group render
+    group_add:
+      - "26"   # video  (host GID — grants GPU display access)
+      - "303"  # render (host GID — grants renderD128 access)
+
+    # ── Persistent state ───────────────────────────────────────
+    volumes:
+      # State volume: SQLite DB, logs, settings JSON
+      - hevc-data:/data
+
+      # Source media — in-place replacement (source = target, no archive)
+      # Replace these with your actual media directory paths on the host.
+      - /path/to/your/media:/media/source:rw
+      - /path/to/your/tv:/media/tv:rw
+
+      # ── Additional source/target pairs ────────────────────────
+      # For a separate output dir or archive, add pairs here and update
+      # CONVERTER_SOURCE_DIRS / CONVERTER_TARGET_MAP / CONVERTER_ARCHIVE_MAP below.
+      # Example:
+      # - /path/to/your/tv_hevc:/media/tv_hevc:rw
+      # - /path/to/your/movies_original:/media/archive:rw
+
+    # ── API port ───────────────────────────────────────────────
+    ports:
+      - "8787:8787"
+
+    # ── Configuration ──────────────────────────────────────────
+    environment:
+      # ---- Paths (inside container) ----
+      CONVERTER_DASHBOARD_HTML: /data/dashboard.html
+      CONVERTER_DB_PATH: /data/conversion.db
+      CONVERTER_LOG_FILE: /data/conversion.log
+      CONVERTER_SETTINGS_PATH: /data/conversion-settings.json
+
+      # ---- GPU ----
+      CONVERTER_VAAPI_DEVICE: /dev/dri/renderD128
+
+      # ---- Encoder binaries ----
+      CONVERTER_FFMPEG: /usr/bin/ffmpeg
+      CONVERTER_FFPROBE: /usr/bin/ffprobe
+
+      # ---- Source / archive / target mappings ----
+      # Colon-separated list of source directory paths (inside container)
+      CONVERTER_SOURCE_DIRS: /media/source:/media/tv
+
+      # Semicolon-separated source=archive pairs — omit for in-place replacement
+      # CONVERTER_ARCHIVE_MAP: /media/source=/media/archive
+
+      # Semicolon-separated source=target pairs — omit for in-place replacement
+      # CONVERTER_TARGET_MAP: /media/source=/media/target
+
+      # ---- Quality policy ----
+      CONVERTER_VIDEO_PRESET: originalHEVC
+      CONVERTER_AUDIO_PRESET: passthrough
+
+      # ---- Watcher tuning ----
+      # How often to rescan source dirs (seconds)
+      CONVERTER_POLL_INTERVAL: "60"
+
+      # A file must be unchanged for this many seconds before conversion starts
+      CONVERTER_STABLE_WINDOW: "30"
+
+      # ---- Retry ----
+      CONVERTER_MAX_RETRIES: "3"
+
+      # ---- API ----
+      CONVERTER_API_HOST: "0.0.0.0"
+      CONVERTER_API_PORT: "8787"
+
+    # Ensure container logs are manageable
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+    # ── Library watcher (cron — pre-populate pending queue) ────
+    # Run from host or Windows to register new files before the next 60s poll:
+    #
+    #   Linux/NixOS (docker exec):
+    #     docker exec hevc-converter python3 /app/library-watcher.py \
+    #       --source-dir /media/source --db-path /data/conversion.db
+    #
+    #   Windows (native Python, NFS-mounted library):
+    #     python library-watcher.py \
+    #       --source-dir "\\NAS\plex\movies" --db-path "\\NAS\plex\data\conversion.db"
+    #
+    #   Cron every 15 min (Linux):
+    #     */15 * * * * docker exec hevc-converter python3 /app/library-watcher.py >> /var/log/hevc-watcher.log 2>&1
+    #
+    #   NixOS systemd timer (add to nix/services.nix):
+    #     systemd.services.hevc-library-watcher = {
+    #       description = "Pre-populate HEVC conversion pending queue";
+    #       serviceConfig = {
+    #         Type = "oneshot";
+    #         ExecStart = "${pkgs.docker}/bin/docker exec hevc-converter "
+    #           + "python3 /app/library-watcher.py "
+    #           + "--source-dir /media/source --db-path /data/conversion.db";
+    #       };
+    #     };
+    #     systemd.timers.hevc-library-watcher = {
+    #       wantedBy = [ "timers.target" ];
+    #       timerConfig = { OnCalendar = "*:0/15"; Persistent = true; };
+    #     };
+
+    # Health check via the API
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: '6.0'
+
+# ── Named volumes ──────────────────────────────────────────────
+volumes:
+  hevc-data:
+    driver: local
+    # Optionally bind-mount state to a host path instead of a Docker volume:
+    # driver_opts:
+    #   type: none
+    #   o: bind
+    #   device: /path/to/hevc-data

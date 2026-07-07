@@ -1,0 +1,128 @@
+# =============================================================
+# HEVC Conversion Service — Test Configuration
+# =============================================================
+# Uses a test/sample directory as the source.
+# Originals are PRESERVED; converted files are written to
+#   /path/to/test/media/converted/
+#
+# Run:
+#   docker compose -f docker-compose.test.yml up -d --build
+#   docker compose -f docker-compose.test.yml logs -f
+#   docker compose -f docker-compose.test.yml down
+#
+# API available at http://localhost:8788/api/health
+# =============================================================
+
+version: "3.8"
+
+services:
+  hevc-converter-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hevc-converter:latest
+    container_name: hevc-converter-test
+    # Do not auto-restart during testing
+    restart: "no"
+
+    # ── Intel GPU device passthrough ───────────────────────────
+    devices:
+      - /dev/dri/renderD128:/dev/dri/renderD128
+
+    # ── Networks ───────────────────────────────────────────────
+    # Also join proxy-net so nginx can reach the API by container name
+    networks:
+      - default
+      - proxy-net
+
+    group_add:
+      - "26"   # video  (host GID — grants GPU display access)
+      - "303"  # render (host GID — grants renderD128 access)
+
+    # ── Volumes ────────────────────────────────────────────────
+    volumes:
+      # Isolated state for the test run (DB, logs, settings)
+      - hevc-test-data:/data
+
+      # Test media source (rw needed — converter writes temp files alongside sources;
+      # originals are preserved because CONVERTER_TARGET_MAP redirects output)
+      # Replace with a directory containing a few sample video files.
+      - /path/to/test/media:/media/source:rw
+
+      # Converted output goes here (separate sub-directory)
+      - /path/to/test/media/converted:/media/target:rw
+
+    # ── API port (8788 avoids clash with production on 8787) ───
+    ports:
+      - "8788:8787"
+
+    # ── Configuration ──────────────────────────────────────────
+    environment:
+      # ---- Paths (inside container) ----
+      CONVERTER_DASHBOARD_HTML: /data/dashboard.html
+      CONVERTER_DB_PATH: /data/conversion.db
+      CONVERTER_LOG_FILE: /data/conversion.log
+      CONVERTER_SETTINGS_PATH: /data/conversion-settings.json
+
+      # ---- GPU ----
+      CONVERTER_VAAPI_DEVICE: /dev/dri/renderD128
+
+      # ---- Encoder binaries ----
+      CONVERTER_FFMPEG: /usr/bin/ffmpeg
+      CONVERTER_FFPROBE: /usr/bin/ffprobe
+
+      # ---- Source / target mappings ----
+      # Source directory scanned for video files
+      CONVERTER_SOURCE_DIRS: /media/source
+      # Write converted files to /media/target (preserves originals)
+      CONVERTER_TARGET_MAP: /media/source=/media/target
+      # No archive map — originals stay in /path/to/test/media/
+
+      # ---- Quality policy ----
+      CONVERTER_VIDEO_PRESET: originalHEVC
+      CONVERTER_AUDIO_PRESET: passthrough
+
+      # ---- Watcher tuning (faster for testing) ----
+      CONVERTER_POLL_INTERVAL: "30"
+      CONVERTER_STABLE_WINDOW: "10"
+
+      # ---- Retry ----
+      CONVERTER_MAX_RETRIES: "3"
+
+      # ---- API ----
+      CONVERTER_API_HOST: "0.0.0.0"
+      CONVERTER_API_PORT: "8787"
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+    # ── Library watcher (cron — pre-populate pending queue) ────
+    # docker exec hevc-converter-test python3 /app/library-watcher.py \
+    #   --source-dir /media/source --db-path /data/conversion.db [--dry-run]
+    # Add --force-requeue to retry permanently failed files.
+
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+# ── Named volume (isolated from production hevc-data) ─────────
+volumes:
+  hevc-test-data:
+    driver: local
+
+# ── Shared network with nginx proxy ───────────────────────────
+# Optional: join an external network so your reverse proxy can reach
+# the converter API by container name. Set name to match your proxy network.
+networks:
+  default:
+    name: hevc_default
+  proxy-net:
+    name: your-proxy-net   # replace with your nginx/proxy network name
+    external: true

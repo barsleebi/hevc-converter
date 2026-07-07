@@ -1,0 +1,18 @@
+# Runtime state — generated at container startup, never commit
+data/
+__pycache__/
+*.pyc
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Developer migration utilities (one-off scripts with local paths)
+cleanup_dupes.py
+migrate_paths.py
+inspect_db.py
+
+# Internal dev docs
+CLAUDE.md
+archive/
+.claude/
